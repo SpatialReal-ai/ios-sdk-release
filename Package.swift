@@ -48,8 +48,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "SpatialRealSDK",
-            url: "https://github.com/SpatialReal-ai/ios-sdk-release/releases/download/v1.0.0-beta.11/SpatialRealSDK_202612091552.zip",
-            checksum: "136e6daf23cfe18f9db26c4362df1cfcdb4bed511edc1513d42c820747c52bba"
+            url: "https://github.com/SpatialReal-ai/ios-sdk-release/releases/download/v1.0.0-beta.12/SpatialRealSDK_202612151155.zip",
+            checksum: "5742626976695914083d3a78a78fc159109348e38c21b829ad7119b473fe3f0d"
         ),
         .target(
             name: "SpatialRealLiveKit",

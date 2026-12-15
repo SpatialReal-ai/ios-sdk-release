@@ -24,19 +24,24 @@ public struct LiveKitConnection: Sendable {
 ///
 /// - `mic`: `.required` (default) publishes the microphone in `start()` and throws `mic-denied` if that fails;
 ///   `.optional` only logs the failure; `.manual` leaves the microphone alone, so manage it yourself through `LiveKitAvatarSession.room`.
+/// - `background`: whether the SDK paints the avatar pack's own background behind the avatar (default `true`).
+///   Pass `false` to paint none, so your own background behind (or on) the container shows.
 public struct LiveKitAvatarSessionOptions {
     public let avatarId: String
     public let credential: String
     public let container: UIView
     public let livekit: LiveKitConnection
     public let mic: MicPolicy
+    public let background: Bool
 
-    public init(avatarId: String, credential: String, container: UIView, livekit: LiveKitConnection, mic: MicPolicy = .required) {
+    public init(avatarId: String, credential: String, container: UIView, livekit: LiveKitConnection, mic: MicPolicy = .required,
+                background: Bool = true) {
         self.avatarId = avatarId
         self.credential = credential
         self.container = container
         self.livekit = livekit
         self.mic = mic
+        self.background = background
     }
 }
 
@@ -46,7 +51,7 @@ public extension SpatialReal {
         guard !options.livekit.url.isEmpty else { throw SpatialRealError(.invalidParams, "`livekit.url` is required.") }
         guard !options.livekit.token.isEmpty else { throw SpatialRealError(.invalidParams, "`livekit.token` is required.") }
         let format = try SessionAudioFormat(codec: .pcm16, sampleRate: LiveKitAvatarSession.sampleRate)
-        let host = try await createSession(HostAvatarSessionOptions(avatarId: options.avatarId, credential: options.credential, container: options.container, audioFormat: format))
+        let host = try await createSession(HostAvatarSessionOptions(avatarId: options.avatarId, credential: options.credential, container: options.container, audioFormat: format, background: options.background))
         return LiveKitAvatarSession(host: host, options: options)
     }
 }

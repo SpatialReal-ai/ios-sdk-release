@@ -38,19 +38,24 @@ public enum AgoraConnection {
 /// - `mic` (`.join` only): `.required` (default) publishes the microphone on join and throws `mic-denied` without
 ///   permission; `.optional` skips publishing when permission is missing; `.manual` leaves the microphone alone so you
 ///   can drive it through `AgoraAvatarSession.engine`. With `.shared`, your app fully owns the microphone.
+/// - `background`: whether the SDK paints the avatar pack's own background behind the avatar (default `true`).
+///   Pass `false` to paint none, so your own background behind (or on) the container shows.
 public struct AgoraAvatarSessionOptions {
     public let avatarId: String
     public let credential: String
     public let container: UIView
     public let agora: AgoraConnection
     public let mic: MicPolicy
+    public let background: Bool
 
-    public init(avatarId: String, credential: String, container: UIView, agora: AgoraConnection, mic: MicPolicy = .required) {
+    public init(avatarId: String, credential: String, container: UIView, agora: AgoraConnection, mic: MicPolicy = .required,
+                background: Bool = true) {
         self.avatarId = avatarId
         self.credential = credential
         self.container = container
         self.agora = agora
         self.mic = mic
+        self.background = background
     }
 }
 
@@ -65,7 +70,7 @@ public extension SpatialReal {
             guard !channel.isEmpty else { throw SpatialRealError(.invalidParams, "`agora.channel` is required.") }
         }
         let format = try SessionAudioFormat(codec: .pcm16, sampleRate: AgoraAvatarSession.sampleRate)
-        let host = try await createSession(HostAvatarSessionOptions(avatarId: options.avatarId, credential: options.credential, container: options.container, audioFormat: format))
+        let host = try await createSession(HostAvatarSessionOptions(avatarId: options.avatarId, credential: options.credential, container: options.container, audioFormat: format, background: options.background))
         return AgoraAvatarSession(host: host, options: options)
     }
 }
