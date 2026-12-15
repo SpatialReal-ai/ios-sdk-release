@@ -12,17 +12,21 @@ import os
 /// - `transport`: the `DailyTransport` your `PipecatClient` uses. The session uses it to send the bot
 ///   one request and to switch the bot's audio track off and on; it never joins, leaves or reads your
 ///   call otherwise.
+/// - `background`: whether the SDK paints the avatar pack's own background behind the avatar (default `true`).
+///   Pass `false` to paint none, so your own background behind (or on) the container shows.
 public struct PipecatAvatarSessionOptions {
     public let avatarId: String
     public let credential: String
     public let container: UIView
     public let transport: DailyTransport
+    public let background: Bool
 
-    public init(avatarId: String, credential: String, container: UIView, transport: DailyTransport) {
+    public init(avatarId: String, credential: String, container: UIView, transport: DailyTransport, background: Bool = true) {
         self.avatarId = avatarId
         self.credential = credential
         self.container = container
         self.transport = transport
+        self.background = background
     }
 }
 
@@ -32,7 +36,8 @@ public extension SpatialReal {
     func createSession(_ options: PipecatAvatarSessionOptions) async throws -> PipecatAvatarSession {
         let format = try SessionAudioFormat.oggOpus(48000)
         let host = try await createSession(HostAvatarSessionOptions(avatarId: options.avatarId, credential: options.credential,
-                                                                    container: options.container, audioFormat: format))
+                                                                    container: options.container, audioFormat: format,
+                                                                    background: options.background))
         return PipecatAvatarSession(host: host, link: DailyBotLink(transport: options.transport))
     }
 }
