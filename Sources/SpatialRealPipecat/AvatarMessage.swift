@@ -15,14 +15,30 @@ enum AvatarWire {
     /// (`{"label": "rtvi-ai", "type": "server-message", "data": {...}}`). Nil for anything that is not
     /// the avatar's.
     static func decode(_ data: Any) -> AvatarMessage? {
-        guard var dict = jsonObject(from: data) as? [String: Any] else { return nil }
+        if case let .avatar(message) = classify(data) { return message }
+        return nil
+    }
+
+    enum Decoded {
+        /// Not an avatar message.
+        case other
+        case avatar(AvatarMessage)
+        /// Carries the avatar tag but fails to decode (telemetry `pipecat_bad_message`).
+        case malformed
+    }
+
+    /// Same as `decode`, but tells "has the tag but fails to decode" apart from "not an avatar message".
+    static func classify(_ data: Any) -> Decoded {
+        guard var dict = jsonObject(from: data) as? [String: Any] else { return .other }
         if dict["tag"] == nil, (dict["type"] as? String) == "server-message", let inner = dict["data"] as? [String: Any] {
             dict = inner
         }
-        guard (dict["tag"] as? String) == tag, let json = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+        guard (dict["tag"] as? String) == tag else { return .other }
+        guard let json = try? JSONSerialization.data(withJSONObject: dict) else { return .malformed }
         var options = JSONDecodingOptions()
         options.ignoreUnknownFields = true
-        return try? AvatarMessage(jsonUTF8Data: json, options: options)
+        guard let message = try? AvatarMessage(jsonUTF8Data: json, options: options) else { return .malformed }
+        return .avatar(message)
     }
 
     /// `AvatarClientMessage{audio_request: {}}` as proto3 JSON with proto field names:

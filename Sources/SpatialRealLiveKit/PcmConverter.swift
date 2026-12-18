@@ -16,6 +16,8 @@ final class PcmConverter: @unchecked Sendable {
     private var lastSample = 0
     private var phase = 0.0
     private var sourceRate = 0
+    /// Buffers that were neither Float32 nor Int16 and had to be dropped (telemetry; the session collects this once per second).
+    private var unsupported = 0
 
     init(targetRate: Int, chunkMs: Int = 40, onChunk: @escaping @Sendable (Data) -> Void) {
         self.targetRate = targetRate
@@ -59,6 +61,7 @@ final class PcmConverter: @unchecked Sendable {
                 }
             }
         } else {
+            lock.lock(); unsupported += 1; lock.unlock()
             return
         }
         push(mono, sampleRate: Int(buffer.format.sampleRate))
@@ -75,6 +78,14 @@ final class PcmConverter: @unchecked Sendable {
             pending.removeFirst(chunkBytes)
             onChunk(Data(chunk))
         }
+    }
+
+    /// Returns and resets the count of buffers dropped for an unsupported format.
+    func takeUnsupported() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let n = unsupported
+        unsupported = 0
+        return n
     }
 
     /// Emits the remaining partial chunk; call when the track goes away or a turn ends.

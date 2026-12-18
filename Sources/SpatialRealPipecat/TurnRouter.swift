@@ -19,8 +19,11 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
     func setAudioOnly(turnID: String)
     /// The turn's end-of-audio flag; the next turn can be opened after this.
     func endTurn(turnID: String)
-    /// Drops every turn the player holds.
+    /// The processor aborted a turn the player holds (`turn_abort`): drops every turn the player holds.
     func interrupt()
+    /// Going back to the call's track (broken stream, transport reconnect, bot left): drops every turn the player
+    /// holds. Not an interrupt.
+    func drop()
 }
 
 /// The call side: the bot's audio track and the message channel back to the processor.
@@ -64,6 +67,8 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
 
     private final class HostTurn {
         let id: String
+        /// When this turn began (turn_start or its first audio chunk, whichever came first; same clock as `now` in `handle(_:now:)`).
+        let began: TimeInterval
         var playerID: String?
         var pendingAudio: [Data] = []
         var pendingFrames: [Data] = []
@@ -76,7 +81,10 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
         var chunks: [Data] = []
         var closed = false
 
-        init(id: String) { self.id = id }
+        init(id: String, began: TimeInterval) {
+            self.id = id
+            self.began = began
+        }
         var isOpen: Bool { playerID != nil }
     }
 
@@ -86,6 +94,46 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
 
     private(set) var route: PipecatVoiceRoute = .call
     var onRouteChange: ((PipecatVoiceRoute) -> Void)?
+
+    /// Signals for telemetry (a fixed enum, no turn ids).
+    enum Signal: Equatable {
+        /// The audio-mode request was sent.
+        case audioRequested
+        /// The processor accepted (`AudioMode(active)`).
+        case audioModeActive
+        /// The processor answered this request with `AudioMode(inactive)`: it answered, but refused.
+        case audioModeRefused
+        /// The first avatar audio chunk after the request.
+        case firstAudio
+        /// The stream broke, fell back to the call track, or this turn degraded to audio only. `turnBegan`: when the affected turn began
+        /// (same clock as `now` in `handle(_:now:)`), nil when no turn is affected. The session uses it to compute the `pipecat_degraded`
+        /// value (ms from that turn's start until now).
+        case degraded(DegradeReason, turnBegan: TimeInterval?)
+    }
+
+    enum DegradeReason: String {
+        case seqGap = "seq_gap"
+        case unknownTurn = "unknown_turn"
+        case nextTurnBeforeLastAudio = "next_turn_before_last_audio"
+        case turnEndWithoutStart = "turn_end_without_start"
+        case turnEndWithoutLastAudio = "turn_end_without_last_audio"
+        case audioModeInactive = "audio_mode_inactive"
+        case transportReconnected = "transport_reconnected"
+        case botLeft = "bot_left"
+        case lateTrackTurn = "late_track_turn"
+        case framesOutOfOrder = "frames_out_of_order"
+        case turnDegraded = "turn_degraded"
+        case processorDegraded = "processor_degraded"
+    }
+
+    var onSignal: ((Signal) -> Void)?
+    /// `now` of the most recent message (used only to set a turn's start time on internal paths that carry no `now`).
+    private var messageNow: TimeInterval = 0
+    /// Request sent, no avatar audio received yet.
+    private var awaitingFirstAudio = false
+    /// The bot left while the avatar had the voice: when it left and when the affected turn began. Reported as
+    /// `bot_left` only once the link confirms our own call is still joined (`botLeftSettled`).
+    private var pendingBotLeft: (departure: Int, at: TimeInterval, turnBegan: TimeInterval?)?
 
     private var mode: Mode = .off
     private var isBotReady = false
@@ -124,15 +172,31 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
     /// The transport reconnected; app messages may have been lost meanwhile.
     func transportReconnected() {
         guard active else { return }
+        if route == .avatar { onSignal?(.degraded(.transportReconnected, turnBegan: currentTurnBegan)) }
         logger.info("transport reconnected: back to the bot's audio track, audio mode requested again")
         backToTrack(requestAgain: true)
     }
 
-    /// The bot is gone (left the call); a new bot starts from scratch.
-    func botLeft() {
+    /// The bot is gone (left the call); a new bot starts from scratch. The voice goes back to the track right away;
+    /// whether this was a degradation waits for `botLeftSettled`: when the app leaves the call, Daily drops the bot
+    /// from the participants too, and that normal end is not a `bot_left`.
+    func botLeft(departure: Int, now: TimeInterval) {
         guard active else { return }
+        if route == .avatar { pendingBotLeft = (departure, now, currentTurnBegan) }
         backToTrack(requestAgain: false)
         isBotReady = false
+    }
+
+    /// A moment after the bot left (`departure` from `botLeft`): `stillInCall` is whether our own call stayed joined
+    /// throughout (`BotDepartureGate`). Only then did the bot leave mid-session (`pipecat_degraded bot_left`, measured to
+    /// when it left). A session that ended meanwhile reports nothing.
+    func botLeftSettled(departure: Int, stillInCall: Bool, now: TimeInterval) {
+        // Only the departure that is pending: a later one replaced it (and has its own settle coming)
+        guard let pending = pendingBotLeft, pending.departure == departure else { return }
+        pendingBotLeft = nil
+        guard active, stillInCall else { return }
+        // value = ms from the affected turn's start to the moment the bot left, not to this check
+        onSignal?(.degraded(.botLeft, turnBegan: pending.turnBegan.map { $0 + (now - pending.at) }))
     }
 
     /// The session ended: drop everything and give the voice back to the call. The bot's readiness
@@ -143,6 +207,8 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
         mode = .off
         isBotReady = false
         active = false
+        awaitingFirstAudio = false
+        pendingBotLeft = nil
     }
 
     /// The bot's audio level from Daily (0...1), about every 100 ms.
@@ -158,16 +224,24 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
 
     func handle(_ message: AvatarMessage, now: TimeInterval) {
         guard active else { return }
+        messageNow = now
         switch message.payload {
         case let .audioMode(m)?:
             guard m.active else {
                 logger.info("audio mode stopped by the processor: back to the bot's audio track")
+                if mode == .requested { onSignal?(.audioModeRefused) }
+                if mode != .off { onSignal?(.degraded(.audioModeInactive, turnBegan: currentTurnBegan)) }
                 backToTrack(requestAgain: false)
                 return
             }
+            if mode == .requested { onSignal?(.audioModeActive) }
             mode = .on(firstTurnID: m.firstTurnID)
             switchIfQuiet(now: now)
         case let .audio(audio)?:
+            if awaitingFirstAudio {
+                awaitingFirstAudio = false
+                onSignal?(.firstAudio)
+            }
             onAudio(audio)
         case let .turnStart(m)?:
             onTurnStart(m.turnID, degraded: m.degraded, now: now)
@@ -187,7 +261,10 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
             onTurnEnd(m.turnID, now: now)
         case let .turnAbort(m)?:
             onTurnAbort(m.turnID, now: now)
-        case .turnOnsets?, .turnEnvelope?, .state?, nil:
+        case let .state(state)?:
+            // The processor itself reported degraded; its message text isn't reported (free text)
+            if state.status == .degraded { onSignal?(.degraded(.processorDegraded, turnBegan: currentTurnBegan)) }
+        case .turnOnsets?, .turnEnvelope?, nil:
             break // Host mode plays sample-exact: no alignment hints needed
         }
     }
@@ -203,6 +280,8 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
             mode = .off
             return
         }
+        awaitingFirstAudio = true
+        onSignal?(.audioRequested)
     }
 
     private var isQuiet: Bool {
@@ -239,7 +318,7 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
     }
 
     private func dropAll(interruptPlayer: Bool) {
-        if interruptPlayer, !inPlayer.isEmpty { player.interrupt() }
+        if interruptPlayer, !inPlayer.isEmpty { player.drop() }
         for id in queue.map(\.id) + Array(unannounced.keys) + Array(trackTurns) { markFinished(id) }
         inPlayer.removeAll()
         queue.removeAll()
@@ -247,7 +326,14 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
         trackTurns.removeAll()
     }
 
-    private func streamBroken(_ why: String) {
+    /// The affected turn: the earliest turn still held (playing or queued); otherwise the earliest of the turns not yet announced by
+    /// turn_start; nil if there are none.
+    private var currentTurnBegan: TimeInterval? {
+        queue.first?.began ?? unannounced.values.map(\.began).min()
+    }
+
+    private func streamBroken(_ reason: DegradeReason, turnBegan: TimeInterval?, _ why: String) {
+        onSignal?(.degraded(reason, turnBegan: turnBegan))
         logger.warning("bot audio stream broken (\(why, privacy: .public)): back to the bot's audio track")
         backToTrack(requestAgain: true)
     }
@@ -267,7 +353,7 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
     /// reconnects are not reliably visible from the app.
     private func checkKnown(_ id: String, _ what: String) {
         guard route == .avatar, !trackTurns.contains(id), !finished.contains(id) else { return }
-        streamBroken("\(what) for turn \(id), whose turn_start never came")
+        streamBroken(.unknownTurn, turnBegan: currentTurnBegan, "\(what) for turn \(id), whose turn_start never came")
     }
 
     private func onAudio(_ a: Pipecat_V1_Audio) {
@@ -278,10 +364,10 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
         if trackTurns.contains(a.turnID) || finished.contains(a.turnID) { return } // on the track, or done with
         if unannounced[a.turnID] == nil, route == .avatar, let open = queue.first(where: { !$0.audioEnded }) {
             // A turn's audio always ends before the next turn's begins (or the turn is aborted first).
-            streamBroken("turn \(a.turnID) began before turn \(open.id)'s last audio")
+            streamBroken(.nextTurnBeforeLastAudio, turnBegan: open.began, "turn \(a.turnID) began before turn \(open.id)'s last audio")
             return
         }
-        let t = unannounced[a.turnID] ?? HostTurn(id: a.turnID)
+        let t = unannounced[a.turnID] ?? HostTurn(id: a.turnID, began: messageNow)
         unannounced[a.turnID] = t
         appendAudio(t, a)
     }
@@ -289,7 +375,7 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
     private func appendAudio(_ t: HostTurn, _ a: Pipecat_V1_Audio) {
         guard !t.audioEnded else { return }
         guard Int(a.seq) == t.nextSeq else {
-            streamBroken("turn \(t.id): audio seq \(a.seq), expected \(t.nextSeq)")
+            streamBroken(.seqGap, turnBegan: t.began, "turn \(t.id): audio seq \(a.seq), expected \(t.nextSeq)")
             return
         }
         t.nextSeq += 1
@@ -316,6 +402,7 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
             if route == .avatar {
                 // A turn that began before audio mode, announced late: its voice is on the track.
                 logger.info("turn \(id, privacy: .public) plays on the bot's audio track")
+                onSignal?(.degraded(.lateTrackTurn, turnBegan: now)) // this turn is announced only now
                 setRoute(.call)
             }
             return
@@ -328,8 +415,11 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
                 return
             }
         }
-        let t = buffered ?? HostTurn(id: id)
-        if degraded { t.audioOnly = true }
+        let t = buffered ?? HostTurn(id: id, began: now)
+        if degraded {
+            t.audioOnly = true
+            onSignal?(.degraded(.turnDegraded, turnBegan: t.began))
+        }
         // The next turn's animation comes after this one's: an earlier turn whose audio is complete gets
         // its end flag now (a lost frames.end / turn_end would otherwise hold every later turn). Its
         // frames keep reaching it by turn id if any are still on the way.
@@ -347,6 +437,7 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
             // A lost chunk or segment would shift every later frame: play the rest as audio only.
             logger.warning("turn \(t.id, privacy: .public): animation segment \(f.segmentSeq) chunk \(f.chunkIndex) out of order; audio only from here")
             t.framesBroken = true
+            onSignal?(.degraded(.framesOutOfOrder, turnBegan: t.began))
             makeAudioOnly(t)
             return
         }
@@ -408,14 +499,14 @@ public enum PipecatVoiceRoute: Sendable, Equatable {
             trackTurnFinished(now: now)
             return
         }
-        if unannounced.removeValue(forKey: id) != nil {
+        if let lost = unannounced.removeValue(forKey: id) {
             // A mode turn always gets its turn_start before its turn_end: it was lost.
-            streamBroken("turn \(id) ended without its turn_start")
+            streamBroken(.turnEndWithoutStart, turnBegan: lost.began, "turn \(id) ended without its turn_start")
             return
         }
         guard let t = hostTurn(id) else { return }
         guard t.audioEnded else {
-            streamBroken("turn \(id) ended without its last audio")
+            streamBroken(.turnEndWithoutLastAudio, turnBegan: t.began, "turn \(id) ended without its last audio")
             return
         }
         if t.isOpen, !t.closed {
