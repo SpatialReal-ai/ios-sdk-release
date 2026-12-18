@@ -22,6 +22,65 @@ enum PacketFlag {
     static let redundant = 0x40
 }
 
+/// Packets and frames the decoder dropped or filled in, accumulated by kind (telemetry `packet_drops`; the session reports the deltas from
+/// its 1-second loop).
+struct PacketDrops: Equatable {
+    /// Bad header or length.
+    var envelope = 0
+    /// gzip failed to decompress.
+    var inflate = 0
+    /// Decompressed content is incomplete.
+    var payload = 0
+    /// Duplicate or late packet: the third or later copy of a frameSeq, or a frameSeq below the last one. The server sends every frame
+    /// twice with the same frameSeq, so the expected second copy is dropped silently and not counted.
+    var duplicate = 0
+    /// Frames that could not be recovered and were filled with the previous frame.
+    var gap = 0
+    /// Times the gap was too large and the data was restarted as a new stream.
+    var resync = 0
+    /// Frames recovered from redundant slots (not counted as dropped).
+    var recovered = 0
+
+    var total: Int { envelope + inflate + payload + duplicate + gap + resync }
+
+    /// The seven `drops` kinds of `packet_drops` (cumulative): incomplete content (payload) is also a broken packet and counts as envelope;
+    /// recovered is not a drop. `pendingFrames`: frames the session evicted by the 200-frame cap before the first audio chunk (the decoder
+    /// can't see them, so the session passes them in). LiveKit packets have no "decodes but is invalid" case: invalid is always 0.
+    func contract(pendingFrames: Int = 0) -> [String: Int] {
+        [
+            "envelope": envelope + payload, "inflate": inflate, "gap": gap, "duplicate": duplicate, "resync": resync,
+            "pending_frames": pendingFrames, "invalid": 0,
+        ]
+    }
+}
+
+/// Reporting cadence for `packet_drops`. The anomaly gate lets through only one event per type every 30 s, and the counts carried by a
+/// suppressed event would be lost, so this accumulates on its own: report on the first drop, then at most once every 30 s, each time with
+/// what was dropped since the last report (value = sum over kinds, `drops` = new drops per kind).
+struct DropsWindow {
+    /// Matches the anomaly gate's dedup window.
+    static let interval: TimeInterval = 30
+    private var reported: [String: Int] = [:]
+    private var lastReport: TimeInterval?
+
+    /// `totals`: per-kind totals since the session was created. Returns this report (and marks it reported) when it is due and there are
+    /// new drops; otherwise nil.
+    mutating func take(_ totals: [String: Int], now: TimeInterval) -> (value: Int, drops: [String: Int])? {
+        if let last = lastReport, now - last < Self.interval { return nil }
+        var fresh: [String: Int] = [:]
+        var sum = 0
+        for (kind, total) in totals {
+            let d = max(0, total - reported[kind, default: 0])
+            fresh[kind] = d
+            sum += d
+        }
+        guard sum > 0 else { return nil }
+        reported = totals
+        lastReport = now
+        return (sum, fresh)
+    }
+}
+
 struct DecodedPacket {
     let flags: Int
     /// `Message` bytes produced by this packet, in frame order; empty for idle, transition and duplicate packets.
@@ -37,20 +96,25 @@ final class AnimationPacketDecoder {
     private static let maxGapFill: Int64 = 10
 
     private var lastSeq = noSeq
+    /// Copies of `lastSeq` seen so far (1 = just the accepted one).
+    private var lastSeqCopies = 0
     private var lastFrame: Data?
+    /// Cumulative since creation; `reset()` does not clear it.
+    private(set) var drops = PacketDrops()
 
     /// Call for a new stream or after a disconnect: forgets the position so the next packet is accepted unconditionally.
     func reset() {
         lastSeq = Self.noSeq
+        lastSeqCopies = 0
         lastFrame = nil
     }
 
     func decode(_ packet: Data) -> DecodedPacket? {
         let b = [UInt8](packet)
-        guard b.count >= Self.header else { return nil }
+        guard b.count >= Self.header else { drops.envelope += 1; return nil }
         let flags = Int(b[0])
         let len = Self.u32(b, 1)
-        guard len >= 0, Self.header + len <= b.count else { return nil }
+        guard len >= 0, Self.header + len <= b.count else { drops.envelope += 1; return nil }
         if flags & PacketFlag.idle != 0 { return DecodedPacket(flags: flags, messages: [], resync: false) }
         if flags & (PacketFlag.transition | PacketFlag.transitionEnd) != 0 { return DecodedPacket(flags: flags, messages: [], resync: false) }
         if len == 0 { return DecodedPacket(flags: flags, messages: [], resync: false) }
@@ -58,13 +122,13 @@ final class AnimationPacketDecoder {
         let body = Data(b[Self.header ..< (Self.header + len)])
         let rawData: Data
         if flags & PacketFlag.gzipped != 0 {
-            guard let inflated = Gunzip.inflate(body) else { return nil }
+            guard let inflated = Gunzip.inflate(body) else { drops.inflate += 1; return nil }
             rawData = inflated
         } else {
             rawData = body
         }
         let raw = [UInt8](rawData)
-        guard raw.count >= 4 else { return nil }
+        guard raw.count >= 4 else { drops.payload += 1; return nil }
         let seq = Int64(UInt32(truncatingIfNeeded: Self.u32(raw, 0)))
 
         let current: Data
@@ -73,7 +137,7 @@ final class AnimationPacketDecoder {
         if flags & PacketFlag.redundant != 0 {
             var off = 4
             let curLen = Self.u32(raw, off); off += 4
-            guard curLen >= 0, off + curLen <= raw.count else { return nil }
+            guard curLen >= 0, off + curLen <= raw.count else { drops.payload += 1; return nil }
             current = Data(raw[off ..< (off + curLen)]); off += curLen
             if off + 4 <= raw.count {
                 let p1 = Self.u32(raw, off); off += 4
@@ -94,7 +158,15 @@ final class AnimationPacketDecoder {
             lastSeq = Self.noSeq
             lastFrame = nil
         }
-        if lastSeq != Self.noSeq, seq <= lastSeq { return DecodedPacket(flags: flags, messages: [], resync: false) } // duplicate or late
+        if lastSeq != Self.noSeq, seq <= lastSeq { // duplicate or late
+            if seq == lastSeq {
+                lastSeqCopies += 1
+                if lastSeqCopies > 2 { drops.duplicate += 1 } // the expected redundant copy is not a drop
+            } else {
+                drops.duplicate += 1
+            }
+            return DecodedPacket(flags: flags, messages: [], resync: false)
+        }
 
         var out: [Data] = []
         if lastSeq != Self.noSeq {
@@ -106,14 +178,18 @@ final class AnimationPacketDecoder {
                 let unrecoverable = missed - Int64(recovered.count)
                 if unrecoverable > Self.maxGapFill || (unrecoverable > 0 && lastFrame == nil) {
                     resync = true
+                    drops.resync += 1
                 } else {
                     if unrecoverable > 0, let held = lastFrame { out.append(contentsOf: Array(repeating: held, count: Int(unrecoverable))) }
                     out.append(contentsOf: recovered)
+                    drops.gap += Int(unrecoverable)
+                    drops.recovered += recovered.count
                 }
             }
         }
         out.append(current)
         lastSeq = seq
+        lastSeqCopies = 1
         lastFrame = current
         return DecodedPacket(flags: flags, messages: out, resync: resync)
     }

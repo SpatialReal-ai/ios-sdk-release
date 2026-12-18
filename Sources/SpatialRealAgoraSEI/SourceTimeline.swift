@@ -21,6 +21,8 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
     func turnEnd()
     /// The server interrupted the turn that is playing: drop whatever is queued.
     func interruptPlayback()
+    /// The avatar republished while a turn was playing: drop whatever is queued. Not a server interrupt.
+    func dropPlayback()
 }
 
 /// The source timeline carried in Agora SEI, reduced to what the host player needs.
@@ -69,6 +71,19 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
         package var decodeSizeMismatches = 0
         /// Most recent mismatch: stream sequence / packet sequence / samples decoded / samples declared.
         package var lastDecodeSizeMismatch: String?
+        /// Times the avatar republished (the publication changed) and all streams of the old publication were dropped.
+        package var republished = 0
+
+        package init() {}
+    }
+
+    /// The most recent stall that ended a turn (the detailed reason for telemetry `receiver_stalled`).
+    package struct Stall: Equatable {
+        /// `tail_incomplete`: the end marker arrived but the tail is incomplete; `no_end_marker`: no end marker and no new data.
+        package let reason: String
+        package let idleSeconds: TimeInterval
+        /// Whether this turn had started playing (a turn that hadn't started and has no data is dropped outright).
+        package let started: Bool
     }
 
     private final class Stream {
@@ -105,6 +120,15 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
     private let now: () -> TimeInterval
     package let options: Options
     package private(set) var stats = Stats()
+    package private(set) var lastStall: Stall?
+    /// Stalls not yet taken by `takeStalls()`: every stall is reported, not only the latest one in a reporting window.
+    private var unreportedStalls: [Stall] = []
+    /// Carriers arriving back to back without rtc_audio (the old publishing format, so there is no sound to get): the times of the first
+    /// and the latest in this run. Cleared by a carrier with audio or by `reset()`. Once it lasts `withoutAudioStallSeconds`, the session
+    /// reports `receiver_stalled` (reason `sei_without_audio`).
+    package private(set) var withoutAudioSpan: (first: TimeInterval, last: TimeInterval)?
+    /// A `sei_without_audio` stall needs SEI to keep arriving with no rtc audio for >= 3 s.
+    nonisolated package static let withoutAudioStallSeconds: TimeInterval = 3
 
     private var publication: String?
     private var active: Stream?
@@ -133,13 +157,20 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
     /// packets can open a new stream; control packets only patch streams already seen (missing packets, end markers).
     package func accept(_ message: RtcSourceMessage, content: Bool) {
         stats.carriers += 1
-        guard let a = message.audio else { stats.withoutAudio += 1; return }
+        guard let a = message.audio else {
+            stats.withoutAudio += 1
+            let t = now()
+            withoutAudioSpan = (withoutAudioSpan?.first ?? t, t)
+            return
+        }
+        withoutAudioSpan = nil
         guard a.sampleRate == 48000, a.channels == 1, !a.publicationID.isEmpty else { stats.invalid += 1; return }
         let t = now()
 
         if let current = publication, current != a.publicationID {
             // The avatar republished: retire everything from the old publication.
             guard content else { return }
+            stats.republished += 1
             dropAll(interruptPlaying: active?.started == true)
             reset()
         }
@@ -205,8 +236,18 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
         let wait = s.end != nil ? options.tailWait : options.idleWait
         if idle >= wait {
             stats.stalled += 1
+            let stall = Stall(reason: s.end != nil ? "tail_incomplete" : "no_end_marker", idleSeconds: idle, started: s.started)
+            lastStall = stall
+            unreportedStalls.append(stall)
             finish(s, natural: false)
         }
+    }
+
+    /// The stalls since the last call, oldest first (telemetry `receiver_stalled`, one anomaly per stall). `reset()` keeps them: they
+    /// already happened.
+    package func takeStalls() -> [Stall] {
+        defer { unreportedStalls = [] }
+        return unreportedStalls
     }
 
     /// Client-side interrupt: retires every stream seen so far (their retransmissions do not open a turn). The session
@@ -220,6 +261,7 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
     /// Avatar left or session ended: forget everything; the next content packet starts over.
     package func reset() {
         dropAll(interruptPlaying: false)
+        withoutAudioSpan = nil
         publication = nil
         retiredThrough = -1
         observedThrough = -1
@@ -396,6 +438,7 @@ extension RtcOpusDecoder: SourceOpusDecoding {}
         for s in pending.values { s.decoder?.release() }
         active = nil
         pending.removeAll()
-        if interruptPlaying { sink.interruptPlayback() }
+        // A republish drops the old streams; it is not a server interrupt (not counted in interrupts)
+        if interruptPlaying { sink.dropPlayback() }
     }
 }

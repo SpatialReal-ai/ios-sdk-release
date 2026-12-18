@@ -17,7 +17,14 @@ import os
 
     var onBotAudioLevel: ((Float) -> Void)?
     var onReconnected: (() -> Void)?
-    var onBotLeft: (() -> Void)?
+    /// The bot left; the argument identifies this departure for `onBotLeftSettled`.
+    var onBotLeft: ((Int) -> Void)?
+    /// About a second after `onBotLeft`, for the same departure: true when it was mid-session (our own call stayed
+    /// joined throughout), false when our call was leaving, left or rejoined (the app ended it). See `BotDepartureGate`.
+    var onBotLeftSettled: ((Int, Bool) -> Void)?
+    private var departures = BotDepartureGate()
+    /// A Daily call failed (telemetry): `audio_request`, `subscription_update`, `audio_level_observer`.
+    var onFailure: ((String) -> Void)?
 
     /// What the router wants for the bot's microphone track.
     private var wantSubscribed = true
@@ -41,6 +48,10 @@ import os
                 self.onBotAudioLevel?(level)
             }
             .store(in: &cancellables)
+        call.$callState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in self?.departures.callStateChanged(joined: state == .joined) }
+            .store(in: &cancellables)
         call.$participants
             .receive(on: DispatchQueue.main)
             .sink { [weak self] participants in self?.participantsChanged(participants) }
@@ -55,11 +66,12 @@ import os
     /// would never come back. Starting it again is harmless.
     func startBotAudioLevels() {
         guard let call else { return }
-        Task { @MainActor [logger] in
+        Task { @MainActor [weak self, logger] in
             do {
                 try await call.startRemoteParticipantsAudioLevelObserver(intervalMs: 100)
             } catch {
                 logger.error("could not start Daily's remote audio levels: \(error.localizedDescription, privacy: .public)")
+                self?.onFailure?("audio_level_observer")
             }
         }
     }
@@ -84,6 +96,7 @@ import os
             return true
         } catch {
             logger.error("could not send the audio request: \(error.localizedDescription, privacy: .public)")
+            onFailure?("audio_request")
             return false
         }
     }
@@ -98,11 +111,12 @@ import os
         let state: SubscriptionState = wantSubscribed ? .subscribed : .unsubscribed
         let update: Update<SubscriptionSettingsUpdate> = .set(media: .set(microphone: .set(subscriptionState: .set(state))))
         // The async form resumes on the main actor; the completion-handler form calls back on Daily's thread.
-        Task { @MainActor [logger] in
+        Task { @MainActor [weak self, logger] in
             do {
                 _ = try await call.updateSubscriptions(forParticipants: .set([id: update]))
             } catch {
                 logger.error("could not update the bot's audio subscription: \(error.localizedDescription, privacy: .public)")
+                self?.onFailure?("subscription_update")
             }
         }
     }
@@ -113,7 +127,15 @@ import os
             let hadBot = botID != nil
             botID = bot?.id
             botInterrupted = false
-            if hadBot { onBotLeft?() }
+            if hadBot {
+                let ticket = departures.botLeft(joined: call?.callState == .joined)
+                onBotLeft?(ticket.id)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self else { return }
+                    self.onBotLeftSettled?(ticket.id, self.departures.settle(ticket, joined: self.call?.callState == .joined))
+                }
+            }
             if botID != nil, !wantSubscribed { applySubscription() }
         }
         guard let bot else { return }
