@@ -1,6 +1,6 @@
 Pod::Spec.new do |spec|
   spec.name         = "SpatialRealSDK"
-  spec.version      = "1.0.0-beta.13"
+  spec.version      = "1.0.0-beta.14"
   spec.summary      = "SpatialReal iOS SDK - real-time avatar rendering, driving and voice chat"
   spec.description  = <<-DESC
                       SpatialRealSDK is a high-performance avatar rendering SDK that provides real-time rendering,
@@ -14,9 +14,9 @@ Pod::Spec.new do |spec|
   spec.ios.deployment_target = "16.0"
   spec.swift_version = "6.0"
   spec.source       = {
-    :http => "https://github.com/SpatialReal-ai/ios-sdk-release/releases/download/v1.0.0-beta.13/SpatialRealSDK_202612181147.zip",
+    :http => "https://github.com/SpatialReal-ai/ios-sdk-release/releases/download/v1.0.0-beta.14/SpatialRealSDK_202612291613.zip",
     :type => "zip",
-    :sha256 => "71aef9178f970f178b05bf52479438dac7f47d73a0ec42d6712d7c806acbb635"
+    :sha256 => "ae42dc118c4f8e5f1e803cc382ea90c09889a3ab782b4b4f4a05a5e86727b3c0"
   }
   spec.vendored_frameworks = "SpatialRealSDK.xcframework"
   spec.frameworks = [
